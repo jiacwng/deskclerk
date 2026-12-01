@@ -80,13 +80,23 @@ def test_a_remote_url_must_be_https(tmp_path: Path, url: str) -> None:
         load_servers(path, {})
 
 
-def test_a_missing_secret_variable_is_named(tmp_path: Path) -> None:
-    path = write(
-        tmp_path,
-        '[[server]]\nname = "a"\nurl = "https://a.test/mcp"\n'
-        'client_id = "abc"\nclient_secret_env = "DESKCLERK_SERVER_NO_SUCH_SECRET"\n',
-    )
-    with pytest.raises(ServersError, match="DESKCLERK_SERVER_NO_SUCH_SECRET"):
+@pytest.mark.parametrize(
+    ("entry", "variable"),
+    [
+        (
+            'client_id = "abc"\nclient_secret_env = "DESKCLERK_SERVER_NO_SUCH_SECRET"\n',
+            "DESKCLERK_SERVER_NO_SUCH_SECRET",
+        ),
+        (
+            'auth = "none"\n[server.headers]\nX-Api-Key = "${env:DESKCLERK_SERVER_A_KEY}"\n',
+            "DESKCLERK_SERVER_A_KEY",
+        ),
+    ],
+    ids=["client_secret", "header"],
+)
+def test_a_missing_variable_is_named(tmp_path: Path, entry: str, variable: str) -> None:
+    path = write(tmp_path, '[[server]]\nname = "a"\nurl = "https://a.test/mcp"\n' + entry)
+    with pytest.raises(ServersError, match=variable):
         load_servers(path, {})
 
 
@@ -122,15 +132,14 @@ def test_a_tool_list_is_read_and_stays_absent_when_not_set(tmp_path: Path) -> No
     assert load_servers(write(tmp_path, entry), {})[0].tools is None
 
 
-def test_a_tool_name_must_not_be_empty(tmp_path: Path) -> None:
-    entry = '[[server]]\nname = "a"\nurl = "https://a.test/mcp"\ntools = ["x", " "]\n'
-    with pytest.raises(ServersError, match="needs a name"):
-        load_servers(write(tmp_path, entry), {})
-
-
-def test_a_repeated_tool_name_is_refused(tmp_path: Path) -> None:
-    entry = '[[server]]\nname = "a"\nurl = "https://a.test/mcp"\ntools = ["x", "x"]\n'
-    with pytest.raises(ServersError, match="tool name"):
+@pytest.mark.parametrize(
+    ("tools", "message"), [('["x", " "]', "needs a name"), ('["x", "x"]', "tool name")]
+)
+def test_a_tool_name_must_not_be_empty_or_repeated(
+    tmp_path: Path, tools: str, message: str
+) -> None:
+    entry = f'[[server]]\nname = "a"\nurl = "https://a.test/mcp"\ntools = {tools}\n'
+    with pytest.raises(ServersError, match=message):
         load_servers(write(tmp_path, entry), {})
 
 
@@ -220,16 +229,6 @@ def test_headers_in_mcp_json_match_toml(tmp_path: Path) -> None:
         ),
     )
     assert load_servers(path, {"DESKCLERK_SERVER_A_KEY": "k1"})[0].headers == (("X-Api-Key", "k1"),)
-
-
-def test_a_missing_header_variable_is_named(tmp_path: Path) -> None:
-    path = write(
-        tmp_path,
-        '[[server]]\nname = "a"\nurl = "https://a.test/mcp"\nauth = "none"\n'
-        '[server.headers]\nX-Api-Key = "${env:DESKCLERK_SERVER_A_KEY}"\n',
-    )
-    with pytest.raises(ServersError, match="DESKCLERK_SERVER_A_KEY"):
-        load_servers(path, {})
 
 
 @pytest.mark.parametrize("name", ["Authorization", "authorization"])
@@ -437,23 +436,20 @@ def test_entries_written_as_toml_are_read_back_unchanged(tmp_path: Path) -> None
     assert read_entries(again) == entries
 
 
-def test_a_header_may_not_read_a_variable_outside_the_server_prefix(tmp_path: Path) -> None:
-    path = write(
-        tmp_path,
-        '[[server]]\nname = "a"\nurl = "https://a.test/mcp"\nauth = "none"\n'
-        '[server.headers]\nX-Api-Key = "${env:DESKCLERK_TOKEN_KEY}"\n',
-    )
-    with pytest.raises(ServersError, match="start with DESKCLERK_SERVER_"):
-        load_servers(path, {"DESKCLERK_TOKEN_KEY": "key"})
-
-
-def test_a_client_secret_may_not_read_a_variable_outside_the_server_prefix(
-    tmp_path: Path,
+@pytest.mark.parametrize(
+    ("entry", "variable"),
+    [
+        (
+            'auth = "none"\n[server.headers]\nX-Api-Key = "${env:DESKCLERK_TOKEN_KEY}"\n',
+            "DESKCLERK_TOKEN_KEY",
+        ),
+        ('client_id = "abc"\nclient_secret_env = "ANTHROPIC_API_KEY"\n', "ANTHROPIC_API_KEY"),
+    ],
+    ids=["header", "client_secret"],
+)
+def test_a_variable_outside_the_server_prefix_may_not_be_read(
+    tmp_path: Path, entry: str, variable: str
 ) -> None:
-    path = write(
-        tmp_path,
-        '[[server]]\nname = "a"\nurl = "https://a.test/mcp"\n'
-        'client_id = "abc"\nclient_secret_env = "ANTHROPIC_API_KEY"\n',
-    )
+    path = write(tmp_path, '[[server]]\nname = "a"\nurl = "https://a.test/mcp"\n' + entry)
     with pytest.raises(ServersError, match="start with DESKCLERK_SERVER_"):
-        load_servers(path, {"ANTHROPIC_API_KEY": "key"})
+        load_servers(path, {variable: "key"})

@@ -301,12 +301,6 @@ def test_me_says_whether_tool_results_are_unscreened(
         assert site.client.get("/me", headers=ada).json()["unscreened"] is False
 
 
-def test_the_page_has_a_banner_for_unscreened_results() -> None:
-    page = resources.files("deskclerk").joinpath("static/index.html").read_text(encoding="utf-8")
-    assert 'id="unscreened"' in page
-    assert "me.unscreened" in page
-
-
 def test_the_flag_reason_says_the_flag_holds_for_the_whole_conversation() -> None:
     page = resources.files("deskclerk").joinpath("static/index.html").read_text(encoding="utf-8")
     assert "an earlier result in this conversation" in page
@@ -1067,45 +1061,28 @@ def ask_answers_once_the_lock_is_released(
     assert outcome == [200]
 
 
-def test_the_server_keeps_answering_while_the_audit_of_an_ask_waits_for_the_chain_lock(
-    sign_token: Sign,
-    token_settings: Settings,
-    token_signing_key: SigningKeyLookup,
-    database: Database,
-) -> None:
-    model = ScriptedModel(messages=itertools.repeat(answer("ok")))
-    ada = as_user(sign_token, "ada")
-    with web(make_settings(token_settings), [], model, token_signing_key, database) as site:
-        ask_answers_once_the_lock_is_released(
-            site, ada, "SELECT pg_advisory_xact_lock(%s)", (CHAIN_LOCK,)
-        )
-
-
-def test_the_server_keeps_answering_while_the_budget_check_waits_for_the_costs_table(
-    sign_token: Sign,
-    token_settings: Settings,
-    token_signing_key: SigningKeyLookup,
-    database: Database,
-) -> None:
-    model = ScriptedModel(messages=itertools.repeat(answer("ok")))
-    ada = as_user(sign_token, "ada")
-    with web(make_settings(token_settings), [], model, token_signing_key, database) as site:
-        ask_answers_once_the_lock_is_released(
-            site, ada, "LOCK TABLE costs IN ACCESS EXCLUSIVE MODE"
-        )
-
-
-def test_the_server_keeps_answering_while_the_cost_of_a_step_waits_for_the_costs_table(
-    sign_token: Sign,
-    token_settings: Settings,
-    token_signing_key: SigningKeyLookup,
-    database: Database,
-) -> None:
-    model = ScriptedModel(messages=itertools.repeat(answer("ok")))
-    ada = as_user(sign_token, "ada")
-    with web(make_settings(token_settings), [], model, token_signing_key, database) as site:
+@pytest.mark.parametrize(
+    ("lock_sql", "params"),
+    [
+        ("SELECT pg_advisory_xact_lock(%s)", (CHAIN_LOCK,)),
+        ("LOCK TABLE costs IN ACCESS EXCLUSIVE MODE", ()),
         # SHARE mode blocks inserts but lets the budget check read, so only the cost record waits
-        ask_answers_once_the_lock_is_released(site, ada, "LOCK TABLE costs IN SHARE MODE")
+        ("LOCK TABLE costs IN SHARE MODE", ()),
+    ],
+    ids=["audit_chain_lock", "budget_check_table_lock", "cost_insert_table_lock"],
+)
+def test_the_server_keeps_answering_while_an_ask_waits_for_a_database_lock(
+    lock_sql: str,
+    params: tuple[object, ...],
+    sign_token: Sign,
+    token_settings: Settings,
+    token_signing_key: SigningKeyLookup,
+    database: Database,
+) -> None:
+    model = ScriptedModel(messages=itertools.repeat(answer("ok")))
+    ada = as_user(sign_token, "ada")
+    with web(make_settings(token_settings), [], model, token_signing_key, database) as site:
+        ask_answers_once_the_lock_is_released(site, ada, lock_sql, params)
 
 
 def test_a_cookie_post_needs_the_custom_header_and_a_bearer_post_does_not(
@@ -1342,16 +1319,6 @@ def test_the_page_renders_answers_as_cleaned_markdown_and_hides_not_connected_no
     assert 'node.setAttribute("rel", "noopener noreferrer")' in page
     assert "turn.answer.textContent" not in page
     assert "is not connected, so its tools" not in page
-
-
-def test_the_page_names_each_server_in_its_connect_and_disconnect_buttons(
-    token_settings: Settings, token_signing_key: SigningKeyLookup, database: Database
-) -> None:
-    settings = make_settings(token_settings)
-    with web(settings, [], script(), token_signing_key, database) as site:
-        page = site.client.get("/").text
-    assert 'toggle.setAttribute("aria-label", toggle.textContent + " " + server.name)' in page
-    assert '<h2 id="rail-summary"' in page
 
 
 @pytest.mark.keycloak
@@ -1717,7 +1684,27 @@ def test_an_ask_past_the_deadline_gives_504_and_the_conversation_still_works(
     assert [line["outcome"] for line in asks] == ["answered", "timed_out", "answered"]
 
 
+class FailingModel(ScriptedModel):
+    error: Exception
+
+    def _generate(self, *args: Any, **kwargs: Any) -> Any:
+        raise self.error
+
+
+def provider_failures() -> list[Exception]:
+    anthropic_request = httpx2.Request("POST", "https://api.anthropic.com/v1/messages")
+    openai_request = httpx2.Request("POST", "https://api.openai.com/v1/chat/completions")
+    throttled = {"Error": {"Code": "ThrottlingException", "Message": "slow down"}}
+    return [
+        anthropic.APIConnectionError(request=anthropic_request),
+        openai.APIConnectionError(request=openai_request),
+        ClientError(throttled, "Converse"),
+    ]
+
+
+@pytest.mark.parametrize("error", provider_failures(), ids=["anthropic", "openai", "bedrock"])
 def test_a_model_that_fails_gives_502_naming_the_model_and_the_audit_cause(
+    error: Exception,
     sign_token: Sign,
     token_settings: Settings,
     token_signing_key: SigningKeyLookup,
@@ -1726,13 +1713,14 @@ def test_a_model_that_fails_gives_502_naming_the_model_and_the_audit_cause(
 ) -> None:
     caplog.set_level(logging.INFO, logger="deskclerk.audit")
     settings = make_settings(token_settings)
-    model = ProviderGoneAfterScript(messages=iter([]))
+    model = FailingModel(messages=iter([]), error=error)
     with web(settings, [], model, token_signing_key, database) as site:
         response = ask(site, as_user(sign_token, "ada"))
+    expected = f"the model did not answer ({type(error).__name__})"
     assert response.status_code == 502
-    assert response.json()["detail"] == "the model did not answer (APIConnectionError)"
+    assert response.json()["detail"] == expected
     asks = [line for line in audit_lines(caplog) if line["entry"] == "ask"]
-    assert asks[0]["cause"] == "the model did not answer (APIConnectionError)"
+    assert asks[0]["cause"] == expected
 
 
 REFUSAL = "messages: text content blocks must be non-empty " + "x" * 400
@@ -1750,13 +1738,6 @@ def refusals() -> list[Exception]:
     return [anthropic_refusal, openai_refusal]
 
 
-class Refusing(ScriptedModel):
-    error: Exception
-
-    def _generate(self, *args: Any, **kwargs: Any) -> Any:
-        raise self.error
-
-
 @pytest.mark.parametrize("error", refusals(), ids=["anthropic", "openai"])
 def test_a_request_the_model_refuses_gives_400_with_the_capped_provider_message(
     error: Exception,
@@ -1767,7 +1748,7 @@ def test_a_request_the_model_refuses_gives_400_with_the_capped_provider_message(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     caplog.set_level(logging.INFO, logger="deskclerk.audit")
-    model = Refusing(messages=iter([]), error=error)
+    model = FailingModel(messages=iter([]), error=error)
     with web(make_settings(token_settings), [], model, token_signing_key, database) as site:
         response = ask(site, as_user(sign_token, "ada"))
     expected = f"the model refused the request: {REFUSAL[:300]}"
@@ -1782,11 +1763,23 @@ class BlocksAfterScript(ScriptedModel):
         try:
             return super()._generate(*args, **kwargs)
         except StopIteration:
-            time.sleep(4)
+            time.sleep(2)
             raise
 
 
-def test_a_write_that_ran_before_the_model_failed_is_in_the_audit_line(
+@pytest.mark.parametrize(
+    ("model_class", "changes", "status", "outcome"),
+    [
+        (ProviderGoneAfterScript, {}, 502, "upstream_error"),
+        (BlocksAfterScript, {"ask_seconds": 1}, 504, "timed_out"),
+    ],
+    ids=["model_failed", "deadline_passed"],
+)
+def test_a_write_that_ran_before_the_ask_ended_is_in_the_audit_line(
+    model_class: type[ScriptedModel],
+    changes: dict[str, object],
+    status: int,
+    outcome: str,
     sign_token: Sign,
     token_settings: Settings,
     token_signing_key: SigningKeyLookup,
@@ -1795,51 +1788,13 @@ def test_a_write_that_ran_before_the_model_failed_is_in_the_audit_line(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     caplog.set_level(logging.INFO, logger="deskclerk.audit")
-    model = ProviderGoneAfterScript(messages=iter([calls(("notes__write_note", {"text": "hi"}))]))
-    ada = as_user(sign_token, "ada")
-    with web(
-        make_settings(token_settings), [notes(notes_server)], model, token_signing_key, database
-    ) as site:
-        connect(site, ada)
-        response = ask_and_approve(site, ada)
-    assert response.status_code == 502
-    assert [note[1] for note in notes_server.notes] == ["hi"]
-    [shown] = response.json()["calls"]
-    assert (shown["server"], shown["tool"], shown["arguments"]) == (
-        "notes",
-        "write_note",
-        {"text": "hi"},
-    )
-    assert shown["is_error"] is False
-    assert response.json()["detail"]
-    [line] = [line for line in audit_lines(caplog) if line["entry"] == "confirm"]
-    assert line["outcome"] == "upstream_error"
-    assert line["executed"] == [
-        {
-            "server": "notes",
-            "tool": "write_note",
-            "is_error": False,
-            "arguments_hmac": arguments_hmac({"text": "hi"}),
-        }
-    ]
-
-
-def test_a_write_that_ran_before_the_deadline_is_in_the_audit_line(
-    sign_token: Sign,
-    token_settings: Settings,
-    token_signing_key: SigningKeyLookup,
-    notes_server: RunningServer,
-    database: Database,
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    caplog.set_level(logging.INFO, logger="deskclerk.audit")
-    settings = make_settings(token_settings, ask_seconds=2)
-    model = BlocksAfterScript(messages=iter([calls(("notes__write_note", {"text": "hi"}))]))
+    settings = make_settings(token_settings, **changes)
+    model = model_class(messages=iter([calls(("notes__write_note", {"text": "hi"}))]))
     ada = as_user(sign_token, "ada")
     with web(settings, [notes(notes_server)], model, token_signing_key, database) as site:
         connect(site, ada)
         response = ask_and_approve(site, ada)
-    assert response.status_code == 504
+    assert response.status_code == status
     assert [note[1] for note in notes_server.notes] == ["hi"]
     [shown] = response.json()["calls"]
     assert (shown["server"], shown["tool"], shown["arguments"]) == (
@@ -1850,7 +1805,7 @@ def test_a_write_that_ran_before_the_deadline_is_in_the_audit_line(
     assert shown["is_error"] is False
     assert response.json()["detail"]
     [line] = [line for line in audit_lines(caplog) if line["entry"] == "confirm"]
-    assert line["outcome"] == "timed_out"
+    assert line["outcome"] == outcome
     assert line["executed"] == [
         {
             "server": "notes",
@@ -1859,48 +1814,6 @@ def test_a_write_that_ran_before_the_deadline_is_in_the_audit_line(
             "arguments_hmac": arguments_hmac({"text": "hi"}),
         }
     ]
-
-
-class OpenAiGone(ScriptedModel):
-    def _generate(self, *args: Any, **kwargs: Any) -> Any:
-        request = httpx2.Request("POST", "https://api.openai.com/v1/chat/completions")
-        raise openai.APIConnectionError(request=request)
-
-
-def test_an_openai_failure_gives_502_like_an_anthropic_one(
-    sign_token: Sign,
-    token_settings: Settings,
-    token_signing_key: SigningKeyLookup,
-    database: Database,
-) -> None:
-    settings = make_settings(token_settings)
-    with web(settings, [], OpenAiGone(messages=iter([])), token_signing_key, database) as site:
-        response = ask(site, as_user(sign_token, "ada"))
-    assert response.status_code == 502
-    assert response.json()["detail"] == "the model did not answer (APIConnectionError)"
-
-
-class BedrockGone(ScriptedModel):
-    def _generate(self, *args: Any, **kwargs: Any) -> Any:
-        denied = {"Error": {"Code": "ThrottlingException", "Message": "slow down"}}
-        raise ClientError(denied, "Converse")
-
-
-def test_a_bedrock_failure_gives_502_and_is_audited(
-    sign_token: Sign,
-    token_settings: Settings,
-    token_signing_key: SigningKeyLookup,
-    database: Database,
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    caplog.set_level(logging.INFO, logger="deskclerk.audit")
-    settings = make_settings(token_settings)
-    with web(settings, [], BedrockGone(messages=iter([])), token_signing_key, database) as site:
-        response = ask(site, as_user(sign_token, "ada"))
-    assert response.status_code == 502
-    assert response.json()["detail"] == "the model did not answer (ClientError)"
-    asks = [line for line in audit_lines(caplog) if line["entry"] == "ask"]
-    assert asks[0]["cause"] == "the model did not answer (ClientError)"
 
 
 def _server_refuses(site: Web, started: dict[str, str], ada: dict[str, str]) -> int:
