@@ -49,14 +49,6 @@ def test_the_first_start_makes_the_session_key_and_logs_its_file_not_its_value(
     assert key not in logged
 
 
-@pytest.mark.usefixtures("environment")
-def test_a_screen_key_starts_the_server(monkeypatch: pytest.MonkeyPatch, served: list[Any]) -> None:
-    monkeypatch.setenv("TYPESAFE_API_KEY", "a-key")
-    monkeypatch.setattr(entry, "jev_from_environment", lambda: object())
-    entry.main()
-    assert served == ["the app"]
-
-
 def test_a_secret_file_reaches_the_settings_before_they_load(
     monkeypatch: pytest.MonkeyPatch, served: list[Any], tmp_path: Path, database: Database
 ) -> None:

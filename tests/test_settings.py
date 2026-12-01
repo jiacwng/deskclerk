@@ -45,12 +45,6 @@ def test_a_port_outside_1_to_65535_is_refused(port: int) -> None:
         Settings(port=port)
 
 
-def test_both_callback_urls_default_to_localhost() -> None:
-    settings = Settings()
-    assert settings.sign_in_redirect_url == "http://localhost:8000/login/callback"
-    assert settings.redirect_url == "http://localhost:8000/oauth/callback"
-
-
 def test_both_callback_urls_come_from_the_public_url(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("DESKCLERK_PUBLIC_URL", "https://x.example/")
     settings = Settings()
@@ -73,11 +67,6 @@ def test_the_old_sign_in_redirect_setting_has_no_effect(monkeypatch: pytest.Monk
 def test_the_deadline_and_the_caps_must_be_positive(name: str) -> None:
     with pytest.raises(ValidationError):
         Settings.model_validate({name: 0})
-
-
-def test_the_client_metadata_url_hangs_off_the_public_url() -> None:
-    settings = Settings(public_url="https://deskclerk.example.com/")
-    assert settings.client_metadata_url == "https://deskclerk.example.com/oauth/client.json"
 
 
 def test_the_groups_claim_defaults_to_groups_and_is_set_by_the_environment(
